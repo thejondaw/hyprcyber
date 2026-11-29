@@ -198,27 +198,44 @@ namespace {
         return info.excluded;
     }
 
-    // auto mode: one corner per side, picked by where the window sits on its monitor
+    // auto mode: cut only the corners on the outer edge of the tiled layout
     uint8_t autoMask(const PHLWINDOW& w) {
         const uint8_t BOTH = g.leftMask | g.rightMask;
-        const auto    MON  = w->m_monitor.lock();
-        if (!MON)
-            return BOTH;
-
-        if (w->m_workspace && w->m_workspace->getWindowCount(std::nullopt, std::nullopt, true) <= 1)
+        if (w->isFloating() || !w->m_workspace)
             return BOTH;
 
         // goal geometry, so corners don't flip mid-animation
-        const auto   POS  = w->position(IGeometric::GEOMETRIC_GOAL);
-        const auto   SIZE = w->size(IGeometric::GEOMETRIC_GOAL);
-        const auto   BOX  = MON->logicalBox();
-        const double MID  = BOX.x + BOX.w / 2.0;
+        const auto POS  = w->position(IGeometric::GEOMETRIC_GOAL);
+        const auto SIZE = w->size(IGeometric::GEOMETRIC_GOAL);
 
-        if (POS.x + SIZE.x <= MID + 1.0)
-            return g.leftMask;
-        if (POS.x >= MID - 1.0)
-            return g.rightMask;
-        return BOTH;
+        // outline of all visible tiled windows on the workspace
+        double minX = POS.x, minY = POS.y, maxX = POS.x + SIZE.x, maxY = POS.y + SIZE.y;
+        for (const auto& o : Desktop::windowState()->windows()) {
+            if (o == w || o->m_workspace != w->m_workspace || !o->mapped() || o->isHidden() || o->isFloating())
+                continue;
+            const auto P = o->position(IGeometric::GEOMETRIC_GOAL);
+            const auto S = o->size(IGeometric::GEOMETRIC_GOAL);
+            minX         = std::min(minX, P.x);
+            minY         = std::min(minY, P.y);
+            maxX         = std::max(maxX, P.x + S.x);
+            maxY         = std::max(maxY, P.y + S.y);
+        }
+
+        constexpr double TOLERANCE = 2.0;
+        const bool       LEFT      = POS.x <= minX + TOLERANCE;
+        const bool       RIGHT     = POS.x + SIZE.x >= maxX - TOLERANCE;
+        const bool       TOP       = POS.y <= minY + TOLERANCE;
+        const bool       BOTTOM    = POS.y + SIZE.y >= maxY - TOLERANCE;
+
+        // the only window (or one covering the whole layout)
+        if (LEFT && RIGHT && TOP && BOTTOM)
+            return BOTH;
+
+        // full height uses left/right_corner, otherwise the corner facing the screen corner
+        const uint8_t LEFTMASK  = TOP && BOTTOM ? g.leftMask : TOP ? CORNER_TL : BOTTOM ? CORNER_BL : 0;
+        const uint8_t RIGHTMASK = TOP && BOTTOM ? g.rightMask : TOP ? CORNER_TR : BOTTOM ? CORNER_BR : 0;
+
+        return (LEFT ? LEFTMASK : 0) | (RIGHT ? RIGHTMASK : 0);
     }
 
     SChamfer chamferFor(SWindowInfo& info) {
@@ -411,7 +428,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
     damageAll();
 
-    return {"hyprcyber", "Asymmetric chamfered window corners", "hyprcyber", "0.2.0"};
+    return {"hyprcyber", "Asymmetric chamfered window corners", "hyprcyber", "0.3.0"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {

@@ -22,7 +22,7 @@
           # same stdenv and headers as the Hyprland it is loaded into (ABI)
           hyprcyber = hl.stdenv.mkDerivation {
             pname = "hyprcyber";
-            version = "0.2.0";
+            version = "0.3.0";
             src = lib.cleanSource ./.;
 
             nativeBuildInputs = [

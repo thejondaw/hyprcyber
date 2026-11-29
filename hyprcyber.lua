@@ -10,13 +10,14 @@ hl.config({
             -- or a fixed list: "top_left bottom_right", "top_left", "all", "none"
             corners = "auto",
 
-            -- auto: window on the left half -> this corner (top_left or bottom_left)
+            -- auto: only corners on the outer edge of the layout are cut,
+            -- e.g. top-left window -> top_left, bottom-right window -> bottom_right.
+            -- Windows between others stay square.
+            -- Full-height window on the left edge -> left_corner (top_left or bottom_left)
             left_corner = "top_left",
-
-            -- auto: window on the right half -> this corner (top_right or bottom_right)
+            -- Full-height window on the right edge -> right_corner (top_right or bottom_right)
             right_corner = "bottom_right",
-
-            -- auto: window in the middle or alone on the workspace -> both corners above
+            -- The only window or a floating one -> both of them
 
             -- window classes that are never chamfered (regex, same as match.class)
             exclude = "firefox|chromium-browser",

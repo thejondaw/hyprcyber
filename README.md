@@ -3,11 +3,10 @@
 Hyprland v0.57.0 plugin that cuts window corners with a straight 45° chamfer
 instead of rounding them. The content, border, shadow and blur all follow the cut.
 
-By default the corners depend on where the window is:
-
-- left half of the screen: top-left corner;
-- right half: bottom-right corner;
-- middle of the screen, or the only window on the workspace: both.
+By default only the corners on the outer edge of the layout are cut: the
+top-left window gets its top-left corner, the bottom-right window its bottom-right
+one, and so on. Windows between other windows stay square. The only window on the
+workspace (or a floating one) gets top-left and bottom-right.
 
 ## Install (NixOS + Home Manager)
 
