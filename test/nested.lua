@@ -1,4 +1,4 @@
--- Nested test session for hyprcyber. Run from inside a running Hyprland:
+-- Nested test session. Run from inside a running Hyprland:
 --   nix build && HYPRCYBER_SO=$(realpath result/lib/libhyprcyber.so) Hyprland -c test/nested.lua
 -- Closing the window (or a crash) only ends the nested session.
 
@@ -16,10 +16,6 @@ hl.config({
     },
 
     decoration = {
-        -- ignored for windows while hyprcyber is loaded
-        rounding       = 10,
-        rounding_power = 2,
-
         shadow = { enabled = true, range = 24, render_power = 2, color = 0xee00e5ff },
         blur   = { enabled = true, size = 6, passes = 2 },
     },
@@ -27,20 +23,20 @@ hl.config({
     plugin = {
         hyprcyber = {
             size         = 16,
-            corners      = "top_left bottom_right",
-            no_maximized = false,
+            corners      = "auto",
+            left_corner  = "top_left",
+            right_corner = "bottom_right",
+            exclude      = "cyber-off",
         },
     },
 })
 
-hl.window_rule({ name = "cyber-float", match = { class = "cyber-float" }, float = true, size = "600 400" })
-hl.window_rule({ name = "cyber-off",   match = { class = "cyber-off" },   rounding = 0 })
-hl.window_rule({ name = "cyber-big",   match = { class = "cyber-big" },   rounding = 32 })
+hl.window_rule({ name = "cyber-float", match = { class = "cyber-float" }, float = true, size = "500 300" })
 
+-- left, right (excluded), floating in the middle
 hl.on("hyprland.start", function()
     hl.exec_cmd("kitty -o background_opacity=0.6")
     hl.exec_cmd("kitty --class cyber-off")
-    hl.exec_cmd("kitty --class cyber-big")
     hl.exec_cmd("kitty --class cyber-float -o background_opacity=0.6")
 end)
 

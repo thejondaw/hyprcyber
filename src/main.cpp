@@ -1,7 +1,9 @@
 #include <dlfcn.h>
+#include <re2/re2.h>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <expected>
 #include <filesystem>
 #include <fstream>
@@ -14,9 +16,12 @@
 #include <hyprland/src/Compositor.hpp>
 #include <hyprland/src/desktop/view/window/Window.hpp>
 #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
+#include <hyprland/src/desktop/view/window/WindowMetadata.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/rule/windowRule/WindowRuleApplicator.hpp>
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
+#include <hyprland/src/output/Monitor.hpp>
+#include <hyprland/src/workspace/HLWorkspace.hpp>
 #include <hyprland/src/state/MonitorState.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/config/values/types/IntValue.hpp>
@@ -25,6 +30,9 @@
 
 using Desktop::View::CWindowPresentation;
 using Desktop::View::IGeometric;
+using Config::Values::CBoolValue;
+using Config::Values::CIntValue;
+using Config::Values::CStringValue;
 
 namespace {
     // keep in sync with chamferMask() in shaders/rounding.glsl
@@ -32,20 +40,26 @@ namespace {
     constexpr float   CHAMFER_POWER_STEP = 1024.F;
 
     constexpr uint8_t CORNER_TL = 1, CORNER_TR = 2, CORNER_BR = 4, CORNER_BL = 8;
+    constexpr uint8_t CORNERS_LEFT = CORNER_TL | CORNER_BL, CORNERS_RIGHT = CORNER_TR | CORNER_BR;
+
+    constexpr char    ROUNDING_GLSL[] = {
+#embed "shaders/rounding.glsl"
+        , 0};
+    constexpr char BORDER_GLSL[] = {
+#embed "shaders/border.glsl"
+        , 0};
+    constexpr char SHADOW_GLSL[] = {
+#embed "shaders/shadow.glsl"
+        , 0};
+    constexpr char INNER_GLOW_GLSL[] = {
+#embed "shaders/inner_glow.glsl"
+        , 0};
 
     constexpr std::array<std::pair<const char*, const char*>, 4> SHADERS = {{
-        {"rounding.glsl",
-#include "rounding.glsl.inc"
-        },
-        {"border.glsl",
-#include "border.glsl.inc"
-        },
-        {"shadow.glsl",
-#include "shadow.glsl.inc"
-        },
-        {"inner_glow.glsl",
-#include "inner_glow.glsl.inc"
-        },
+        {"rounding.glsl", ROUNDING_GLSL},
+        {"border.glsl", BORDER_GLSL},
+        {"shadow.glsl", SHADOW_GLSL},
+        {"inner_glow.glsl", INNER_GLOW_GLSL},
     }};
 
     // break the build if Hyprland changes the signatures we hook
@@ -56,22 +70,41 @@ namespace {
     using FnFloat  = float (*)(CWindowPresentation*);
     using FnCorner = bool (*)(CWindowPresentation*, double, double);
 
+    struct SWindowInfo {
+        PHLWINDOWREF window;
+        std::string  appID;
+        uint32_t     generation = 0;
+        bool         excluded   = false;
+    };
+
+    struct SChamfer {
+        float   leg  = 0.F; // logical px
+        uint8_t mask = 0;
+    };
+
     struct {
-        HANDLE                                                       handle = nullptr;
+        HANDLE                                                      handle = nullptr;
 
-        CFunctionHook*                                               hookRounding      = nullptr;
-        CFunctionHook*                                               hookRoundingPower = nullptr;
-        CFunctionHook*                                               hookCorner        = nullptr;
+        CFunctionHook*                                              hookRounding      = nullptr;
+        CFunctionHook*                                              hookRoundingPower = nullptr;
+        CFunctionHook*                                              hookCorner        = nullptr;
 
-        SP<Config::Values::CIntValue>                                size;
-        SP<Config::Values::CStringValue>                             corners;
-        SP<Config::Values::CBoolValue>                               noMaximized;
+        SP<CIntValue>                                               size;
+        SP<CStringValue>                                            corners, leftCorner, rightCorner, exclude;
+        SP<CBoolValue>                                              noMaximized;
 
-        uint8_t                                                      mask = CORNER_TL | CORNER_BR;
-        CHyprSignalListener                                          configReloaded;
-        std::filesystem::path                                        shaderDir;
+        // parsed settings, refreshed on config reload
+        bool                                                        autoMode    = true;
+        uint8_t                                                     fixedMask   = 0;
+        uint8_t                                                     leftMask    = CORNER_TL;
+        uint8_t                                                     rightMask   = CORNER_BR;
+        UP<re2::RE2>                                                excludeRe;
+        uint32_t                                                    generation = 1;
 
-        std::unordered_map<const CWindowPresentation*, PHLWINDOWREF> owners;
+        CHyprSignalListener                                         configReloaded;
+        std::filesystem::path                                       shaderDir;
+
+        std::unordered_map<const CWindowPresentation*, SWindowInfo> windows;
     } g;
 
     std::expected<uint8_t, std::string> parseCorners(const std::string& str) {
@@ -83,7 +116,7 @@ namespace {
             if (tok.empty() || tok == "none")
                 continue;
             else if (tok == "all")
-                mask |= CORNER_TL | CORNER_TR | CORNER_BR | CORNER_BL;
+                mask |= CORNERS_LEFT | CORNERS_RIGHT;
             else if (tok == "top_left")
                 mask |= CORNER_TL;
             else if (tok == "top_right")
@@ -98,84 +131,159 @@ namespace {
         return mask;
     }
 
-    // CWindowPresentation keeps its window private, so map it back through the public window list
-    PHLWINDOW windowOf(const CWindowPresentation* self) {
-        if (const auto it = g.owners.find(self); it != g.owners.end()) {
-            if (const auto w = it->second.lock(); w && &w->presentation() == self)
-                return w;
-            g.owners.erase(it);
+    // a single corner on the given side
+    auto sideValidator(uint8_t side) {
+        return [side](const Config::STRING& s) -> std::expected<void, std::string> {
+            const auto R = parseCorners(s);
+            if (!R || std::popcount(*R) != 1 || !(*R & side))
+                return std::unexpected(side == CORNERS_LEFT ? "must be top_left or bottom_left" : "must be top_right or bottom_right");
+            return {};
+        };
+    }
+
+    bool isEmpty(const std::string& s) {
+        return s.empty() || s == "[[EMPTY]]";
+    }
+
+    void applySettings() {
+        const auto CORNERS = g.corners->value();
+        g.autoMode         = CORNERS == "auto";
+        if (const auto R = parseCorners(CORNERS); !g.autoMode && R)
+            g.fixedMask = *R;
+        if (const auto R = parseCorners(g.leftCorner->value()); R && *R)
+            g.leftMask = *R & CORNERS_LEFT;
+        if (const auto R = parseCorners(g.rightCorner->value()); R && *R)
+            g.rightMask = *R & CORNERS_RIGHT;
+
+        const auto EXCLUDE = g.exclude->value();
+        g.excludeRe.reset();
+        if (!isEmpty(EXCLUDE)) {
+            auto re = makeUnique<re2::RE2>(EXCLUDE, re2::RE2::Quiet);
+            if (re->ok())
+                g.excludeRe = std::move(re);
         }
 
-        if (g.owners.size() > 512)
-            g.owners.clear();
+        g.generation++;
+    }
+
+    // CWindowPresentation keeps its window private, so map it back through the public window list
+    SWindowInfo* infoOf(const CWindowPresentation* self) {
+        if (const auto it = g.windows.find(self); it != g.windows.end()) {
+            if (const auto w = it->second.window.lock(); w && &w->presentation() == self)
+                return &it->second;
+            g.windows.erase(it);
+        }
+
+        if (g.windows.size() > 512)
+            g.windows.clear();
 
         for (const auto& w : Desktop::windowState()->windows()) {
-            if (&w->presentation() == self) {
-                g.owners[self] = w;
-                return w;
-            }
+            if (&w->presentation() == self)
+                return &(g.windows[self] = SWindowInfo{.window = w});
         }
 
         return nullptr;
     }
 
-    // chamfer leg in logical px, 0 = no chamfer
-    float chamferFor(const PHLWINDOW& w) {
-        if (g.mask == 0)
-            return 0.F;
+    bool isExcluded(SWindowInfo& info, const PHLWINDOW& w) {
+        if (!g.excludeRe)
+            return false;
 
-        const auto MODE = Fullscreen::controller()->getFullscreenModes(w).internal;
+        const auto& APPID = w->metadata().appID();
+        if (info.generation != g.generation || info.appID != APPID) {
+            info.appID      = APPID;
+            info.generation = g.generation;
+            info.excluded   = re2::RE2::FullMatch(APPID, *g.excludeRe);
+        }
+        return info.excluded;
+    }
+
+    // auto mode: one corner per side, picked by where the window sits on its monitor
+    uint8_t autoMask(const PHLWINDOW& w) {
+        const uint8_t BOTH = g.leftMask | g.rightMask;
+        const auto    MON  = w->m_monitor.lock();
+        if (!MON)
+            return BOTH;
+
+        if (w->m_workspace && w->m_workspace->getWindowCount(std::nullopt, std::nullopt, true) <= 1)
+            return BOTH;
+
+        // goal geometry, so corners don't flip mid-animation
+        const auto   POS  = w->position(IGeometric::GEOMETRIC_GOAL);
+        const auto   SIZE = w->size(IGeometric::GEOMETRIC_GOAL);
+        const auto   BOX  = MON->logicalBox();
+        const double MID  = BOX.x + BOX.w / 2.0;
+
+        if (POS.x + SIZE.x <= MID + 1.0)
+            return g.leftMask;
+        if (POS.x >= MID - 1.0)
+            return g.rightMask;
+        return BOTH;
+    }
+
+    SChamfer chamferFor(SWindowInfo& info) {
+        const auto W = info.window.lock();
+        if (!W || isExcluded(info, W))
+            return {};
+
+        const auto MODE = Fullscreen::controller()->getFullscreenModes(W).internal;
         if (MODE == Fullscreen::FSMODE_FULLSCREEN || (MODE == Fullscreen::FSMODE_MAXIMIZED && g.noMaximized->value()))
-            return 0.F;
+            return {};
+
+        SChamfer res;
+        res.mask = g.autoMode ? autoMask(W) : g.fixedMask;
 
         // a "rounding" window/workspace rule overrides the size for that window
-        const auto& RULE = w->m_ruleApplicator->rounding();
-        if (RULE.hasValue())
-            return std::max<Config::INTEGER>(RULE.value(), 0);
+        const auto& RULE = W->m_ruleApplicator->rounding();
+        res.leg          = std::max<Config::INTEGER>(RULE.hasValue() ? RULE.value() : g.size->value(), 0);
 
-        return std::max<Config::INTEGER>(g.size->value(), 0);
+        if (res.mask == 0)
+            res.leg = 0.F;
+        return res;
     }
 
     float hkRounding(CWindowPresentation* self) {
-        const auto W = windowOf(self);
-        if (!W)
+        auto* info = infoOf(self);
+        if (!info)
             return ((FnFloat)g.hookRounding->m_original)(self);
 
-        return chamferFor(W);
+        return chamferFor(*info).leg;
     }
 
     float hkRoundingPower(CWindowPresentation* self) {
-        const auto W = windowOf(self);
-        if (!W || chamferFor(W) <= 0.F)
+        auto*      info = infoOf(self);
+        const auto CH   = info ? chamferFor(*info) : SChamfer{};
+        if (CH.leg <= 0.F)
             return ((FnFloat)g.hookRoundingPower->m_original)(self);
 
-        return CHAMFER_POWER_BASE + sc<float>(g.mask) / CHAMFER_POWER_STEP;
+        return CHAMFER_POWER_BASE + sc<float>(CH.mask) / CHAMFER_POWER_STEP;
     }
 
     // true if (x, y) falls into a cut-off corner, so input passes through
     bool hkIsInCurvedCorner(CWindowPresentation* self, double x, double y) {
-        const auto W = windowOf(self);
-        if (!W)
+        auto* info = infoOf(self);
+        if (!info)
             return ((FnCorner)g.hookCorner->m_original)(self, x, y);
 
-        const double LEG = chamferFor(W);
-        if (LEG <= 0 || self->borderSize() >= LEG)
+        const auto CH = chamferFor(*info);
+        const auto W  = info->window.lock();
+        if (!W || CH.leg <= 0 || self->borderSize() >= CH.leg)
             return false;
 
-        const auto   POS  = W->position(IGeometric::GEOMETRIC_CURRENT);
-        const auto   SIZE = W->size(IGeometric::GEOMETRIC_CURRENT);
-        const double LX   = x - POS.x;
-        const double LY   = y - POS.y;
+        const auto   POS    = W->position(IGeometric::GEOMETRIC_CURRENT);
+        const auto   SIZE   = W->size(IGeometric::GEOMETRIC_CURRENT);
+        const double LX     = x - POS.x;
+        const double LY     = y - POS.y;
         const bool   RIGHT  = LX > SIZE.x / 2.0;
         const bool   BOTTOM = LY > SIZE.y / 2.0;
         const auto   BIT    = BOTTOM ? (RIGHT ? CORNER_BR : CORNER_BL) : (RIGHT ? CORNER_TR : CORNER_TL);
 
-        if (!(g.mask & BIT))
+        if (!(CH.mask & BIT))
             return false;
 
         const double DX = RIGHT ? SIZE.x - LX : LX;
         const double DY = BOTTOM ? SIZE.y - LY : LY;
-        return DX + DY < std::min({LEG, SIZE.x / 2.0, SIZE.y / 2.0});
+        return DX + DY < std::min({sc<double>(CH.leg), SIZE.x / 2.0, SIZE.y / 2.0});
     }
 
     CFunctionHook* hook(const char* symbol, void* destination) {
@@ -197,7 +305,7 @@ namespace {
                 HyprlandAPI::removeFunctionHook(g.handle, *h);
             *h = nullptr;
         }
-        g.owners.clear();
+        g.windows.clear();
     }
 
     bool installShaders() {
@@ -252,22 +360,37 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     if (std::string{__hyprland_api_get_hash()} != __hyprland_api_get_client_hash())
         fail("built against different Hyprland headers than the running Hyprland, refusing to load");
 
-    g.size        = makeShared<Config::Values::CIntValue>("plugin:hyprcyber:size", "chamfer size in logical px", 12, Config::Values::SIntValueOptions{.min = 0, .max = 256});
-    g.corners     = makeShared<Config::Values::CStringValue>("plugin:hyprcyber:corners", "corners to chamfer", "top_left bottom_right",
-                                                         Config::Values::SStringValueOptions{.validator = [](const Config::STRING& s) -> std::expected<void, std::string> {
-                                                             if (const auto r = parseCorners(s); !r)
-                                                                 return std::unexpected(r.error());
-                                                             return {};
-                                                         }});
-    g.noMaximized = makeShared<Config::Values::CBoolValue>("plugin:hyprcyber:no_maximized", "no chamfer on maximized windows", false);
+    g.size    = makeShared<CIntValue>("plugin:hyprcyber:size", "chamfer size in logical px", 12, Config::Values::SIntValueOptions{.min = 0, .max = 256});
+    g.corners = makeShared<CStringValue>("plugin:hyprcyber:corners", "\"auto\" or a list of corners", "auto",
+                                         Config::Values::SStringValueOptions{.validator = [](const Config::STRING& s) -> std::expected<void, std::string> {
+                                             if (s == "auto")
+                                                 return {};
+                                             if (const auto R = parseCorners(s); !R)
+                                                 return std::unexpected(R.error());
+                                             return {};
+                                         }});
+    g.leftCorner  = makeShared<CStringValue>("plugin:hyprcyber:left_corner", "auto: corner for windows on the left", "top_left",
+                                            Config::Values::SStringValueOptions{.validator = sideValidator(CORNERS_LEFT)});
+    g.rightCorner = makeShared<CStringValue>("plugin:hyprcyber:right_corner", "auto: corner for windows on the right", "bottom_right",
+                                             Config::Values::SStringValueOptions{.validator = sideValidator(CORNERS_RIGHT)});
+    g.exclude     = makeShared<CStringValue>("plugin:hyprcyber:exclude", "regex of window classes without chamfer", "",
+                                         Config::Values::SStringValueOptions{.validator = [](const Config::STRING& s) -> std::expected<void, std::string> {
+                                             if (isEmpty(s))
+                                                 return {};
+                                             re2::RE2 re(s, re2::RE2::Quiet);
+                                             if (!re.ok())
+                                                 return std::unexpected("invalid regex: " + re.error());
+                                             return {};
+                                         }});
+    g.noMaximized = makeShared<CBoolValue>("plugin:hyprcyber:no_maximized", "no chamfer on maximized windows", false);
 
-    for (const auto& v : {SP<Config::Values::IValue>(g.size), SP<Config::Values::IValue>(g.corners), SP<Config::Values::IValue>(g.noMaximized)}) {
+    for (const SP<Config::Values::IValue>& v :
+         std::initializer_list<SP<Config::Values::IValue>>{g.size, g.corners, g.leftCorner, g.rightCorner, g.exclude, g.noMaximized}) {
         if (!HyprlandAPI::addConfigValueV2(handle, v))
             fail(std::format("failed to register {}", v->name()));
     }
 
-    if (const auto r = parseCorners(g.corners->value()); r)
-        g.mask = *r;
+    applySettings();
 
     g.hookRounding      = hook("_ZN7Desktop4View19CWindowPresentation8roundingEv", (void*)&hkRounding);
     g.hookRoundingPower = hook("_ZN7Desktop4View19CWindowPresentation13roundingPowerEv", (void*)&hkRoundingPower);
@@ -284,15 +407,11 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         fail("failed to install chamfer shaders");
     }
 
-    g.configReloaded = Event::bus()->m_events.config.reloaded.listen([] {
-        if (const auto r = parseCorners(g.corners->value()); r)
-            g.mask = *r;
-        damageAll();
-    });
+    g.configReloaded = Event::bus()->m_events.config.reloaded.listen([] { applySettings(); });
 
     damageAll();
 
-    return {"hyprcyber", "Asymmetric chamfered window corners", "hyprcyber", "0.1.0"};
+    return {"hyprcyber", "Asymmetric chamfered window corners", "hyprcyber", "0.2.0"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
