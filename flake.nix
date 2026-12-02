@@ -34,6 +34,7 @@
 
             meta = {
               description = "Hyprland plugin: asymmetric chamfered window corners";
+              license = lib.licenses.bsd3;
               platforms = lib.platforms.linux;
             };
           };

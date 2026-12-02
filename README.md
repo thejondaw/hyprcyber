@@ -48,3 +48,7 @@ All settings are in [`hyprcyber.lua`](hyprcyber.lua).
 nix build
 HYPRCYBER_SO=$(realpath result/lib/libhyprcyber.so) Hyprland -c test/nested.lua
 ```
+
+## License
+
+BSD-3-Clause
